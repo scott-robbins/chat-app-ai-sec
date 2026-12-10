@@ -3794,6 +3794,7 @@ User's original question: ${userMsg}`;
 					// Strip the prefix from the actual query sent to OpenCode
 					const wikiQuery = userMsg.replace(wikiPrefixPattern, "").trim();
 					console.log("[OPENCODE WIKI DISPATCH] Detected wiki query:", wikiQuery);
+					const wikiStart = Date.now();
 
 					try {
 						const controller = new AbortController();
@@ -3819,12 +3820,13 @@ User's original question: ${userMsg}`;
 						}
 
 						const session = await sessionRes.json() as any;
-						const sessionId = session.id;
+						const ocSessionId = session.id;
+						console.log("[OPENCODE WIKI DISPATCH] Session created:", ocSessionId, "elapsed ms:", Date.now() - wikiStart);
 
 						// Step 2 — Send wiki query with explicit MCP directive
-						const wikiPrompt = `Use the cf-portal_wiki-mcp-server MCP tool to search the Cloudflare internal wiki. Answer this question comprehensively with relevant wiki links, page titles, and key details. If the query is about reference architectures or processes, prioritize customer implementation examples and step-by-step details. Question: ${wikiQuery}`;
-
-						const msgRes = await fetch(`https://opencode.jolenesego.com/session/${sessionId}/message`, {
+						const wikiPrompt = `Search the internal Cloudflare wiki FIRST using the cf-portal_wiki-mcp-server MCP tool. Only use public Cloudflare documentation if the wiki returns nothing relevant, and state which source each part of your answer came from. Answer comprehensively with wiki page titles, links, and key details. If the query is about reference architectures or processes, prioritize customer implementation examples and step-by-step details. If the wiki tool errors or returns no results, say that plainly at the start of your answer instead of guessing. Question: ${wikiQuery}`;
+						
+						const msgRes = await fetch(`https://opencode.jolenesego.com/session/${ocSessionId}/message`, {
 							method: "POST",
 							headers: {
 								"Content-Type": "application/json",
