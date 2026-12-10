@@ -3825,39 +3825,84 @@ User's original question: ${userMsg}`;
 
 						// Step 2 — Send wiki query with explicit MCP directive
 						const wikiPrompt = `Search the internal Cloudflare wiki FIRST using the cf-portal_wiki-mcp-server MCP tool. Only use public Cloudflare documentation if the wiki returns nothing relevant, and state which source each part of your answer came from. Answer comprehensively with wiki page titles, links, and key details. If the query is about reference architectures or processes, prioritize customer implementation examples and step-by-step details. If the wiki tool errors or returns no results, say that plainly at the start of your answer instead of guessing. Question: ${wikiQuery}`;
-						
-						const msgRes = await fetch(`https://opencode.jolenesego.com/session/${ocSessionId}/message`, {
-							method: "POST",
-							headers: {
-								"Content-Type": "application/json",
-								"CF-Access-Client-Id": this.env.OPENCODE_CLIENT_ID,
-								"CF-Access-Client-Secret": this.env.OPENCODE_CLIENT_SECRET
-							},
-							body: JSON.stringify({
-								parts: [{ type: "text", text: wikiPrompt }]
-							}),
-							signal: controller.signal
-						});
 
-						if (!msgRes.ok) {
-							clearTimeout(timeoutId);
-							throw new Error(`OpenCode message failed: ${msgRes.status}`);
-						}
+						const msgUrl = "https://opencode.jolenesego.com/session/" + ocSessionId + "/message";
 
-						const msgData = await msgRes.json() as any;
+						// Session exists, so the 180 s timer has done its job
 						clearTimeout(timeoutId);
 
-						// Step 3 — Extract text response
-						const parts = msgData.parts || [];
-						const textPart = parts.find((p: any) => p.type === "text");
-						const rawWikiData = textPart?.text || "OpenCode returned no response.";
+						// Step 2b - Fire the prompt without awaiting. OpenCode keeps working even if the edge drops this POST with a 524.
+						const postState = { status: 0 };
+						fetch(msgUrl, {
+						method: "POST",
+						headers: debugHeaders,
+						body: JSON.stringify({ parts: [{ type: "text", text: wikiPrompt }] }),
+						signal: controller.signal
+						}).then((r) => {
+						postState.status = r.status;
+						console.log("[OPENCODE WIKI DISPATCH] Message POST settled:", r.status, "elapsed ms:", Date.now() - wikiStart);
+						}).catch((e: any) => {
+						console.log("[OPENCODE WIKI DISPATCH] Message POST ended:", e?.name || String(e), "elapsed ms:", Date.now() - wikiStart);
+						});
 
-						console.log("[OPENCODE WIKI DISPATCH] Wiki data retrieved, length:", rawWikiData.length);
+						// Step 3 - Poll until the final assistant message finishes
+						const POLL_INTERVAL_MS = 5000;
+						const POLL_CAP_MS = 220000;
+						let finalMsg: any = null;
+						let polls = 0;
+
+						while (Date.now() - wikiStart < POLL_CAP_MS) {
+						await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+						polls++;
+
+						if (postState.status >= 400 && postState.status < 500) {
+							throw new Error("OpenCode rejected the wiki prompt: " + postState.status);
+						}
+
+						const pollRes = await fetch(msgUrl, { method: "GET", headers: debugHeaders });
+						if (!pollRes.ok) {
+							console.log("[OPENCODE WIKI DISPATCH] Poll", polls, "non-ok:", pollRes.status);
+							continue;
+						}
+
+						const messages = await pollRes.json() as any[];
+						const last = messages[messages.length - 1];
+						if (!last || last.info?.role !== "assistant" || !last.info?.time?.completed) continue;
+						if (last.info.finish === "tool-calls") continue;
+
+						finalMsg = last;
+						console.log("[OPENCODE WIKI DISPATCH] Run finished. finish:", last.info.finish, "polls:", polls, "elapsed ms:", Date.now() - wikiStart);
+						break;
+						}
+
+						// Drop the dangling POST; the answer is already written or we gave up
+						controller.abort();
+
+						if (!finalMsg) {
+						throw new Error("OpenCode wiki run did not finish within " + (POLL_CAP_MS / 1000) + " s");
+						}
+						if (finalMsg.info.finish !== "stop") {
+						throw new Error("OpenCode wiki run ended with finish: " + finalMsg.info.finish);
+						}
+
+						// Join text parts from the final message only; drop reasoning and tool parts
+						const rawWikiData = (finalMsg.parts || [])
+						.filter((p: any) => p.type === "text" && typeof p.text === "string")
+						.map((p: any) => p.text)
+						.join("\n\n")
+						.trim();
+
+						if (!rawWikiData) {
+						throw new Error("OpenCode wiki run finished with no answer text");
+						}
+
+						console.log("[OPENCODE WIKI DISPATCH] Wiki data retrieved, length:", rawWikiData.length, "preview:", rawWikiData.slice(0, 200));
+
 
 						// Step 4 — Format through Claude Haiku for native Jolene voice
 						const formattingPrompt = `You are Jolene. The following is Cloudflare internal wiki search results retrieved via OpenCode. 
 Format this as a native Jolene response — use your voice, emoji, snark where appropriate, and structure it cleanly.
-Do NOT mention OpenCode, MCP, or technical plumbing. Just present the wiki findings naturally as if you'd looked them up yourself.
+Keep the source attribution from the raw data (internal wiki vs public docs). If the raw data says the wiki errored or returned nothing, say that plainly at the top. Skip tool and plumbing details.
 Include the wiki links but present them conversationally.
 If the query is about processes or reference architectures, prioritize actionable step-by-step details Scott can use in his work.
 
@@ -3877,7 +3922,7 @@ User's original question: ${wikiQuery}`;
 						const haiku_body = {
 							model: "claude-haiku-4-5",
 							messages: [{ role: "user", content: formattingPrompt }],
-							max_tokens: 2048
+							max_tokens: 4096
 						};
 
 						const haikuRes = await fetch(haiku_url, {
@@ -3906,7 +3951,8 @@ User's original question: ${wikiQuery}`;
 
 					} catch (err: any) {
 						console.error("[OPENCODE WIKI] Exception:", err.message);
-						const errorResponse = `I tried to search the Cloudflare wiki but hit a snag — make sure OpenCode is running on your MacBook and the tunnel is up. 📖`;
+						const errorResponse = "The Cloudflare wiki lookup failed after " + Math.round((Date.now() - wikiStart) / 1000) + " s: " + (err?.message || String(err)) + ". Check Live Tail for [OPENCODE WIKI DISPATCH] lines. A timeout means OpenCode was likely still working when Jolene stopped waiting. It does not mean the tunnel is down. 📖";
+
 						await this.env.jolene_db.prepare("INSERT INTO messages (session_id, role, content) VALUES (?, ?, ?)")
 							.bind(sessionId, "assistant", errorResponse).run();
 						return new Response(`data: ${JSON.stringify({ response: errorResponse, audioUrl: null })}\n\ndata: [DONE]\n\n`);
